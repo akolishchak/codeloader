@@ -1,0 +1,212 @@
+//
+// CodeLoader
+// 
+// Created by Andrey Kolishchak
+//
+
+#include <cstdint>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+#include <sys/types.h>
+#include <utility>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <pthread/pthread_spis.h>
+#include "context.h"
+
+template <class F>
+class scope_exit {
+public:
+    explicit scope_exit(F fn) : fn_(std::move(fn)) {}
+    ~scope_exit() { fn_(); }
+
+    scope_exit(const scope_exit&) = delete;
+    scope_exit& operator=(const scope_exit&) = delete;
+
+private:
+    F fn_;
+};
+
+__attribute__((section("__DATA,__boot_data"), used))
+static LoaderContext context {};
+
+std::pair<mach_vm_address_t, mach_vm_address_t> vm_map(task_t task, mach_vm_address_t region_address, mach_vm_size_t* mapped_size) {
+    mach_vm_size_t region_size;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name;
+    kern_return_t kr = mach_vm_region(task, &region_address, &region_size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &info_count, &object_name);
+    if (kr != KERN_SUCCESS) {
+        std::fprintf(stderr, "mach_vm_region failed: %s\n", mach_error_string(kr));
+        return {};
+    }
+    scope_exit release_object([&] {
+        mach_port_deallocate(mach_task_self(), object_name);
+    });
+
+    mach_vm_address_t target_address = 0;
+    info.protection = VM_PROT_NONE;
+    info.max_protection = VM_PROT_NONE;
+    mach_vm_size_t target_size = (region_size + vm_page_size - 1) & ~(vm_page_size - 1);
+    kr = mach_vm_remap(task, &target_address, target_size, 0, VM_FLAGS_RETURN_DATA_ADDR | VM_FLAGS_ANYWHERE, mach_task_self(), 
+                  (mach_vm_address_t)region_address, false, &info.protection, &info.max_protection, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+        std::fprintf(stderr, "mach_vm_remap failed: %s\n", mach_error_string(kr));
+        return {};
+    }
+
+    *mapped_size = target_size;
+    std::printf("protection: 0x%x, max_protection: 0x%x\n", info.protection, info.max_protection);
+
+    return {target_address, region_address};
+}
+
+void init_function_table(FunctionTable* functions) {
+    functions->dlopen = &::dlopen;
+    functions->dlsym = &::dlsym;
+    functions->mach_msg = &::mach_msg;
+    functions->mach_port_allocate = &::mach_port_allocate;
+    functions->mach_port_mod_refs = &::mach_port_mod_refs;
+    functions->mach_task_self_ = &::mach_task_self_;
+    functions->mach_thread_self = &::mach_thread_self;
+    functions->pthread_create_from_mach_thread = &::pthread_create_from_mach_thread;
+    functions->pthread_detach = &::pthread_detach;
+    functions->pthread_self = &::pthread_self;
+    functions->thread_terminate = &::thread_terminate;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 1) {
+        std::fprintf(stderr, "Usage: %s\n", argv[0]);
+        return 1;
+    }
+
+    pid_t pid = getpid();
+    //pid_t pid = std::strtol(argv[1], nullptr, 10);
+
+    task_t task;
+    kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
+    if (kr != KERN_SUCCESS) {
+        std::fprintf(stderr, "task_for_pid failed: %s\n", mach_error_string(kr));
+        return 1;
+    }
+    scope_exit release_task([&] {
+        mach_port_deallocate(mach_task_self(), task);
+    });
+
+
+    Dl_info info;
+    dladdr((void*)&boot_loader, &info);
+
+    const auto image_base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+    mach_vm_size_t boot_code_size = 0;
+    auto [boot_code, boot_code_local] = vm_map(task, image_base, &boot_code_size);
+    if (boot_code == 0) {
+        std::fprintf(stderr, "Failed to map boot_code\n");
+        return 1;
+    }
+    scope_exit release_boot_code([&] {
+        mach_vm_deallocate(task, boot_code, boot_code_size);
+    });
+
+    unsigned long segment_size = 0;
+    const uint8_t* segment_address = getsectiondata(&_mh_execute_header, "__DATA", "__boot_data", &segment_size);
+    if (segment_address == nullptr || segment_size == 0) {
+        std::fprintf(stderr, "could not find %s,%s\n", "__DATA", "__boot_data");
+        return 0;
+    }
+
+    mach_vm_size_t boot_data_size = 0;
+    auto [boot_data, boot_data_local] = vm_map(task, (mach_vm_address_t)segment_address, &boot_data_size);
+    if (boot_data == 0) {
+        std::fprintf(stderr, "Failed to map __DATA,__boot_data\n");
+        return 1;
+    }
+    scope_exit release_boot_data([&] {
+        mach_vm_deallocate(task, boot_data, boot_data_size);
+    });
+
+    std::printf("Mapped boot_code at 0x%llx\n", boot_code);
+    std::printf("Mapped boot_data at 0x%llx\n", boot_data);
+
+    init_function_table(&context.functions);
+    context.boot_loader_pthread = reinterpret_cast<BootLoaderPthread>(boot_code + (reinterpret_cast<uintptr_t>(&boot_loader_pthread) - boot_code_local));
+    std::strncpy(context.dylib_path, "./payload.dylib", sizeof(context.dylib_path) - 1);
+    std::strncpy(context.function_name, "test", sizeof(context.function_name) - 1);
+    context.result = 0;
+
+    arm_thread_state64_t state{};
+    state.__pc = boot_code + reinterpret_cast<uintptr_t>(&boot_loader) - boot_code_local;
+    state.__sp = boot_data + (reinterpret_cast<uintptr_t>(&context.stack_storage) + 0x3f80) - boot_data_local;
+
+    thread_act_array_t act_list = nullptr;
+    mach_msg_type_number_t act_listCnt = 0;
+    kr = task_threads(task, &act_list, &act_listCnt);
+    if (kr != KERN_SUCCESS || act_listCnt == 0) {
+        std::fprintf(stderr, "task_threads failed: %s\n", mach_error_string(kr));
+        return 1;
+    }
+
+    scope_exit release_act_list([&] {
+        for (mach_msg_type_number_t i = 0; i < act_listCnt; ++i) {
+            mach_port_deallocate(mach_task_self(), act_list[i]);
+        }
+        vm_deallocate(task, reinterpret_cast<vm_address_t>(act_list), act_listCnt * sizeof(thread_act_t));
+    });
+
+    auto state_count = ARM_THREAD_STATE64_COUNT;
+    kr = thread_convert_thread_state(act_list[0], 2, ARM_THREAD_STATE64, (thread_state_t)&state, state_count, (thread_state_t)&state, &state_count);
+    if (kr != KERN_SUCCESS) {
+        std::fprintf(stderr, "thread_convert_thread_state failed: %s\n", mach_error_string(kr));
+        return 1;
+    }
+
+    state.__x[0] = boot_data + reinterpret_cast<uintptr_t>(&context) - boot_data_local;
+
+    thread_act_t thread_act = THR_ACT_NULL;
+    kr = thread_create_running(task, ARM_THREAD_STATE64, (thread_state_t)&state, state_count, &thread_act);
+    if (kr != KERN_SUCCESS) {
+        std::fprintf(stderr, "thread_create_running failed: %s\n", mach_error_string(kr));
+        return 1;
+    }
+
+    scope_exit release_thread([&] {
+        mach_port_deallocate(task, thread_act);
+    });
+
+    dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_MACH_SEND, thread_act, DISPATCH_MACH_SEND_DEAD, queue);
+    if (!source) {
+        std::fprintf(stderr, "dispatch_source_create failed\n");
+        return 1;
+    }
+    scope_exit release_source([&] {
+        dispatch_source_cancel(source);
+        dispatch_release(source);
+    });
+
+    dispatch_source_set_event_handler(source, ^{
+        std::printf("Thread terminated\n");
+        dispatch_source_cancel(source);
+    });
+
+    dispatch_source_set_cancel_handler(source, ^{
+        dispatch_semaphore_signal(done);
+    });
+    
+    dispatch_resume(source);
+
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+
+    return 0;
+}
