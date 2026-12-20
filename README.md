@@ -3,6 +3,10 @@
 codeloader is a process injection tool for macOS on arm64 (arm64e is not supported).
 It loads a dynamic library and calls one of the library’s exported functions.
 
+The bootstrapper is plain C++, with no hand-written assembly or address
+translation of its own. It shares the loader’s struct definitions, so
+there’s no need to keep field offsets in sync by hand.
+
 ## How it works
 
 - The bootstrapper’s code and data context are mapped into the target process
