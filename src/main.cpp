@@ -43,7 +43,7 @@ std::pair<mach_vm_address_t, mach_vm_address_t> vm_map(task_t task, mach_vm_addr
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t object_name;
-    kern_return_t kr = mach_vm_region(task, &region_address, &region_size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &info_count, &object_name);
+    kern_return_t kr = mach_vm_region(mach_task_self(), &region_address, &region_size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &info_count, &object_name);
     if (kr != KERN_SUCCESS) {
         std::fprintf(stderr, "mach_vm_region failed: %s\n", mach_error_string(kr));
         return {};
