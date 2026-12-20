@@ -5,7 +5,7 @@ It loads a dynamic library and calls one of the library’s exported functions.
 
 The bootstrapper is plain C++, with no hand-written assembly or address
 translation of its own. It shares the loader’s struct definitions, so
-there’s no need to keep field offsets in sync by hand.
+there’s no need to keep field offsets in sync.
 
 ## How it works
 
