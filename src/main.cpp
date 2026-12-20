@@ -1,5 +1,5 @@
 //
-// CodeLoader
+// CodeLoader, codeloader
 // 
 // Created by Andrey Kolishchak
 //
@@ -22,6 +22,16 @@
 #include <pthread/pthread_spis.h>
 #include "context.h"
 
+
+//
+// Loader context, placed in a separate section to be mapped into the target process
+//
+__attribute__((section("__DATA,__boot_data"), used))
+static LoaderContext context {};
+
+//
+// scoped release of a resource
+//
 template <class F>
 class scope_exit {
 public:
@@ -35,10 +45,15 @@ private:
     F fn_;
 };
 
-__attribute__((section("__DATA,__boot_data"), used))
-static LoaderContext context {};
-
+//
+// Map a memory region from the current process to the target process.
+// This function uses mach_vm_remap to map the region into the target process with the same protection as in the current process.
+// So we dont need mach_vm_allocate, mach_vm_write, mach_vm_protect, etc.
+//
 std::pair<mach_vm_address_t, mach_vm_address_t> vm_map(task_t task, mach_vm_address_t region_address, mach_vm_size_t* mapped_size) {
+    //
+    // Get the size of the region to be mapped
+    //
     mach_vm_size_t region_size;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
@@ -48,10 +63,12 @@ std::pair<mach_vm_address_t, mach_vm_address_t> vm_map(task_t task, mach_vm_addr
         std::fprintf(stderr, "mach_vm_region failed: %s\n", mach_error_string(kr));
         return {};
     }
-    scope_exit release_object([&] {
-        mach_port_deallocate(mach_task_self(), object_name);
-    });
+    
+    mach_port_deallocate(mach_task_self(), object_name);
 
+    //
+    // Map the region into the target process
+    //
     mach_vm_address_t target_address = 0;
     info.protection = VM_PROT_NONE;
     info.max_protection = VM_PROT_NONE;
@@ -69,6 +86,9 @@ std::pair<mach_vm_address_t, mach_vm_address_t> vm_map(task_t task, mach_vm_addr
     return {target_address, region_address};
 }
 
+//
+// Initialize the function table with the addresses of the functions to be used in the target process
+//
 void init_function_table(FunctionTable* functions) {
     functions->dlopen = &::dlopen;
     functions->dlsym = &::dlsym;
@@ -103,10 +123,17 @@ int main(int argc, char** argv) {
     });
 
 
+    //
+    // Get base address of the boot_payload.dylib.
+    //
     Dl_info info;
     dladdr((void*)&boot_loader, &info);
-
     const auto image_base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+    //
+    // Map the boot_payload.dylib into the target process
+    // Use dynamic library instead of section to ensure proper protection in the target process.
+    // The section is mapped with VM_PROT_READ | VM_PROT_WRITE, which is not executable.
+    //
     mach_vm_size_t boot_code_size = 0;
     auto [boot_code, boot_code_local] = vm_map(task, image_base, &boot_code_size);
     if (boot_code == 0) {
@@ -117,6 +144,9 @@ int main(int argc, char** argv) {
         mach_vm_deallocate(task, boot_code, boot_code_size);
     });
 
+    //
+    // Map the __DATA,__boot_data section into the target process
+    //
     unsigned long segment_size = 0;
     const uint8_t* segment_address = getsectiondata(&_mh_execute_header, "__DATA", "__boot_data", &segment_size);
     if (segment_address == nullptr || segment_size == 0) {
@@ -137,16 +167,28 @@ int main(int argc, char** argv) {
     std::printf("Mapped boot_code at 0x%llx\n", boot_code);
     std::printf("Mapped boot_data at 0x%llx\n", boot_data);
 
+    //
+    // Now we have mapped the boot_payload.dylib and the __DATA,__boot_data section into the target process.
+    // And also accessible from the current process. Now we can initialize the loader context for the target.
+    //
     init_function_table(&context.functions);
     context.boot_loader_pthread = reinterpret_cast<BootLoaderPthread>(boot_code + (reinterpret_cast<uintptr_t>(&boot_loader_pthread) - boot_code_local));
     std::strncpy(context.dylib_path, "./payload.dylib", sizeof(context.dylib_path) - 1);
     std::strncpy(context.function_name, "test", sizeof(context.function_name) - 1);
     context.result = 0;
 
+    //
+    // In the sthread state with pc and stack by setting the program counter to the boot_loader
+    // function, and the stack pointer to the stack_storage in the loader context.
+    //
     arm_thread_state64_t state{};
     state.__pc = boot_code + reinterpret_cast<uintptr_t>(&boot_loader) - boot_code_local;
     state.__sp = boot_data + (reinterpret_cast<uintptr_t>(&context.stack_storage) + 0x3f80) - boot_data_local;
 
+    //
+    // Use thread_convert_thread_state to convert the thread state from the current process to the target process.
+    // Note - we do not support arm64e.
+    //
     thread_act_array_t act_list = nullptr;
     mach_msg_type_number_t act_listCnt = 0;
     kr = task_threads(task, &act_list, &act_listCnt);
@@ -169,8 +211,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    //
+    // Set the first argument of the boot_loader function to the address of the loader context in the target process.
+    //
     state.__x[0] = boot_data + reinterpret_cast<uintptr_t>(&context) - boot_data_local;
 
+    //
+    // Create a new thread in the target process
+    //
     thread_act_t thread_act = THR_ACT_NULL;
     kr = thread_create_running(task, ARM_THREAD_STATE64, (thread_state_t)&state, state_count, &thread_act);
     if (kr != KERN_SUCCESS) {
@@ -182,6 +230,9 @@ int main(int argc, char** argv) {
         mach_port_deallocate(task, thread_act);
     });
 
+    //
+    // Wait for the thread termination
+    //
     dispatch_queue_t queue = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
 

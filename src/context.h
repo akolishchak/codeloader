@@ -13,6 +13,9 @@
 #include <pthread/pthread_spis.h>
 #include <type_traits>
 
+//
+// Function table for the functions to be used by boot_payload
+//
 struct FunctionTable {
     decltype(&::dlopen) dlopen;
     decltype(&::dlsym) dlsym;
@@ -35,6 +38,9 @@ static_assert(sizeof(FunctionTable) == 11 * sizeof(void*));
 static_assert(std::is_standard_layout_v<FunctionTable>);
 static_assert(std::is_trivially_copyable_v<FunctionTable>);
 
+//
+// pthread context
+//
 struct PthreadContext {
     const FunctionTable* functions;
     const char* dylib_path;
@@ -46,6 +52,9 @@ struct PthreadContext {
 
 using BootLoaderPthread = void* (*)(void*);
 
+//
+// mach thread context
+//
 struct LoaderContext {
     FunctionTable functions;
     BootLoaderPthread boot_loader_pthread;
@@ -55,6 +64,8 @@ struct LoaderContext {
     alignas(16) uint8_t stack_storage[0x4000];
 };
 
-
+//
+// boot_loader.ydlib exports
+//
 extern "C" void boot_loader(LoaderContext* context);
 extern "C" void* boot_loader_pthread(void* context);
