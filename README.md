@@ -2,7 +2,6 @@
 
 codeloader is a process injection tool for macOS on arm64 (arm64e is not supported).
 It loads a dynamic library and calls one of the library’s exported functions.
-In the current version, the target process is codeloader itself.
 
 ## How it works
 
