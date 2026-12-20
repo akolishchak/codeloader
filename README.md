@@ -3,19 +3,18 @@
 codeloader is a process injection tool for macOS on arm64 (arm64e is not supported).
 It loads a dynamic library and calls one of the library’s exported functions.
 
-The bootstrapper is plain C++, with no hand-written assembly or address
-translation of its own. It shares the loader’s struct definitions, so
-there’s no need to keep field offsets in sync.
-
 ## How it works
 
-- The bootstrapper’s code and data context are mapped into the target process
-  via `mach_vm_remap()`, so there’s no need to call `mach_vm_allocate`,
-  `mach_vm_write` or `mach_vm_protect`.
+- The bootstrapper is small and clean, written in plain C++ with no
+  hand-written assembly or address translation of its own. It shares the
+  loader’s struct definitions, so there’s no need to keep field offsets in sync.
 
-- The bootstrapper contains `boot_loader()`, a Mach thread that initializes
-  and spawns `boot_loader_pthread()`, which loads the actual payload in the
-  target process.
+- Its code and data context are mapped into the target process
+  via `mach_vm_remap()`. This keeps the loader simple since there’s no need
+  to call `mach_vm_allocate`, `mach_vm_write` or `mach_vm_protect`.
+
+- The Mach thread runs `boot_loader()`, which initializes and spawns
+  `boot_loader_pthread()` to load the payload.
 
 ## Repository layout
 
