@@ -5,24 +5,22 @@
 //
 
 #include <cstdint>
-#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <unistd.h>
-#include <sys/types.h>
 #include <utility>
+
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <libproc.h>
+#include <mach-o/getsect.h>
+#include <mach-o/ldsyms.h>
 #include <mach/machine.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
-#include <dispatch/dispatch.h>
-#include <pthread.h>
 #include <ptrauth.h>
-#include <pthread/pthread_spis.h>
+#include <sys/types.h>
+
 #include "context.h"
 
 
