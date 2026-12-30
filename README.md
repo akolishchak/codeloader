@@ -1,6 +1,6 @@
 # codeloader
 
-codeloader is a process injection tool for macOS on arm64 and arm64e, including
+codeloader is a process injection tool for macOS on `arm64` and `arm64e`, including
 arm64e pointer authentication (PAC).
 It loads a dynamic library and calls one of the library’s exported functions.
 
@@ -17,7 +17,7 @@ It loads a dynamic library and calls one of the library’s exported functions.
 - The Mach thread runs `boot_loader()`, which initializes and spawns
   `boot_loader_pthread()` to load the payload.
 
-- The loader detects the target CPU subtype and handles pointer authentication
+- The loader detects the target process subtype (`arm64`/`arm64e`) and handles pointer authentication
   accordingly.
 
 ## Repository layout

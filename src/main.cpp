@@ -238,7 +238,7 @@ int main(int argc, char** argv) {
     context.boot_loader_pthread = reinterpret_cast<BootLoaderPthread>(signed_boot_loader_pthread);
     std::strncpy(context.dylib_path, "./payload.dylib", sizeof(context.dylib_path) - 1);
     std::strncpy(context.function_name, "test", sizeof(context.function_name) - 1);
-    context.result = 0;
+    context.result = -10;
 
     //
     // In the sthread state with pc and stack by setting the program counter to the boot_loader
