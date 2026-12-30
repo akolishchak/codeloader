@@ -13,12 +13,15 @@
 #include <sys/types.h>
 #include <utility>
 #include <dlfcn.h>
+#include <libproc.h>
+#include <mach/machine.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
+#include <ptrauth.h>
 #include <pthread/pthread_spis.h>
 #include "context.h"
 
@@ -89,18 +92,71 @@ std::pair<mach_vm_address_t, mach_vm_address_t> vm_map(task_t task, mach_vm_addr
 //
 // Initialize the function table with the addresses of the functions to be used in the target process
 //
-void init_function_table(FunctionTable* functions) {
-    functions->dlopen = &::dlopen;
-    functions->dlsym = &::dlsym;
-    functions->mach_msg = &::mach_msg;
-    functions->mach_port_allocate = &::mach_port_allocate;
-    functions->mach_port_mod_refs = &::mach_port_mod_refs;
-    functions->mach_task_self_ = &::mach_task_self_;
-    functions->mach_thread_self = &::mach_thread_self;
-    functions->pthread_create_from_mach_thread = &::pthread_create_from_mach_thread;
-    functions->pthread_detach = &::pthread_detach;
-    functions->pthread_self = &::pthread_self;
-    functions->thread_terminate = &::thread_terminate;
+void init_function_table(FunctionTable* functions, bool arm64e) {
+    if (arm64e) {
+        //
+        // target is arn64e, use the original function pointers since this is also arm64e process
+        //
+        functions->dlopen = &::dlopen;
+        functions->dlsym = &::dlsym;
+        functions->mach_msg = &::mach_msg;
+        functions->mach_port_allocate = &::mach_port_allocate;
+        functions->mach_port_mod_refs = &::mach_port_mod_refs;
+        functions->mach_task_self_ = &::mach_task_self_;
+        functions->mach_thread_self = &::mach_thread_self;
+        functions->pthread_create_from_mach_thread = &::pthread_create_from_mach_thread;
+        functions->pthread_detach = &::pthread_detach;
+        functions->pthread_self = &::pthread_self;
+        functions->thread_terminate = &::thread_terminate;
+    } else {
+        //
+        // strip signatures for non arm64e
+        //
+        functions->dlopen = reinterpret_cast<decltype(&::dlopen)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::dlopen), ptrauth_key_function_pointer)
+        );
+        functions->dlsym = reinterpret_cast<decltype(&::dlsym)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::dlsym), ptrauth_key_function_pointer)
+        );
+        functions->mach_msg = reinterpret_cast<decltype(&::mach_msg)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::mach_msg), ptrauth_key_function_pointer)
+        );
+        functions->mach_port_allocate = reinterpret_cast<decltype(&::mach_port_allocate)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::mach_port_allocate), ptrauth_key_function_pointer)
+        );
+        functions->mach_port_mod_refs = reinterpret_cast<decltype(&::mach_port_mod_refs)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::mach_port_mod_refs), ptrauth_key_function_pointer)
+        );
+        functions->mach_task_self_ = reinterpret_cast<decltype(&::mach_task_self_)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::mach_task_self_), ptrauth_key_function_pointer)
+        );
+        functions->mach_thread_self = reinterpret_cast<decltype(&::mach_thread_self)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::mach_thread_self), ptrauth_key_function_pointer)
+        );
+        functions->pthread_create_from_mach_thread = reinterpret_cast<decltype(&::pthread_create_from_mach_thread)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::pthread_create_from_mach_thread), ptrauth_key_function_pointer)
+        );
+        functions->pthread_detach = reinterpret_cast<decltype(&::pthread_detach)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::pthread_detach), ptrauth_key_function_pointer)
+        );
+        functions->pthread_self = reinterpret_cast<decltype(&::pthread_self)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::pthread_self), ptrauth_key_function_pointer)
+        );
+        functions->thread_terminate = reinterpret_cast<decltype(&::thread_terminate)>(
+            ptrauth_strip(reinterpret_cast<void*>(&::thread_terminate), ptrauth_key_function_pointer)
+        );
+    }
+}
+
+bool is_arm64e(pid_t pid) {
+    proc_archinfo info{};
+
+    if (proc_pidinfo(pid, PROC_PIDARCHINFO, 0, &info, sizeof(info)) == sizeof(info)) {
+        auto subtype = info.p_cpusubtype & ~CPU_SUBTYPE_MASK;
+        return subtype == CPU_SUBTYPE_ARM64E;
+    }
+
+    return false;
 }
 
 int main(int argc, char** argv) {
@@ -109,9 +165,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    pid_t pid = getpid();
-    // TODO: uncomment
-    //pid_t pid = std::strtol(argv[1], nullptr, 10);
+    // pid_t pid = getpid();
+    pid_t pid = std::strtol(argv[1], nullptr, 10);
 
     task_t task;
     kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
@@ -122,7 +177,6 @@ int main(int argc, char** argv) {
     scope_exit release_task([&] {
         mach_port_deallocate(mach_task_self(), task);
     });
-
 
     //
     // Get base address of the boot_payload.dylib.
@@ -169,11 +223,23 @@ int main(int argc, char** argv) {
     std::printf("Mapped boot_data at 0x%llx\n", boot_data);
 
     //
+    // Do not sign function pointers for non arm64e
+    //
+    bool arm64e = is_arm64e(pid);
+
+    //
     // Now we have mapped the boot_payload.dylib and the __DATA,__boot_data section into the target process.
     // And also accessible from the current process. Now we can initialize the loader context for the target.
     //
-    init_function_table(&context.functions);
-    context.boot_loader_pthread = reinterpret_cast<BootLoaderPthread>(boot_code + (reinterpret_cast<uintptr_t>(&boot_loader_pthread) - boot_code_local));
+    init_function_table(&context.functions, arm64e);
+    uintptr_t raw_boot_loader_pthread = boot_code
+                                      + reinterpret_cast<uintptr_t>(ptrauth_strip(reinterpret_cast<void*>(&boot_loader_pthread), ptrauth_key_function_pointer))
+                                      - boot_code_local;
+    void* signed_boot_loader_pthread = arm64e
+                                       ? ptrauth_sign_unauthenticated(reinterpret_cast<void*>(raw_boot_loader_pthread), ptrauth_key_process_independent_code, 0)
+                                       : reinterpret_cast<void*>(raw_boot_loader_pthread);
+
+    context.boot_loader_pthread = reinterpret_cast<BootLoaderPthread>(signed_boot_loader_pthread);
     std::strncpy(context.dylib_path, "./payload.dylib", sizeof(context.dylib_path) - 1);
     std::strncpy(context.function_name, "test", sizeof(context.function_name) - 1);
     context.result = 0;
@@ -183,8 +249,12 @@ int main(int argc, char** argv) {
     // function, and the stack pointer to the stack_storage in the loader context.
     //
     arm_thread_state64_t state{};
-    state.__pc = boot_code + reinterpret_cast<uintptr_t>(&boot_loader) - boot_code_local;
-    state.__sp = boot_data + (reinterpret_cast<uintptr_t>(&context.stack_storage) + 0x3f80) - boot_data_local;
+    uintptr_t raw_pc = boot_code
+                     + reinterpret_cast<uintptr_t>(ptrauth_strip(reinterpret_cast<void*>(&boot_loader), ptrauth_key_function_pointer))
+                     - boot_code_local;
+    void* signed_pc = ptrauth_sign_unauthenticated(reinterpret_cast<void*>(raw_pc), ptrauth_key_process_independent_code, ptrauth_string_discriminator("pc"));
+    arm_thread_state64_set_pc_presigned_fptr(state, signed_pc);
+    arm_thread_state64_set_sp(state, reinterpret_cast<void*>(boot_data + (reinterpret_cast<uintptr_t>(&context.stack_storage) + 0x3f80) - boot_data_local));
 
     //
     // Use thread_convert_thread_state to convert the thread state from the current process to the target process.
@@ -259,6 +329,8 @@ int main(int argc, char** argv) {
     dispatch_resume(source);
 
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+
+    std::printf("Boot loader finished with result: %d\n", context.result);
 
     return 0;
 }
