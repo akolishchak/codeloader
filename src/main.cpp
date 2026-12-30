@@ -93,7 +93,7 @@ std::pair<mach_vm_address_t, mach_vm_address_t> vm_map(task_t task, mach_vm_addr
 void init_function_table(FunctionTable* functions, bool arm64e) {
     if (arm64e) {
         //
-        // target is arn64e, use the original function pointers since this is also arm64e process
+        // The target is arm64e, so use the original function pointers from this arm64e process.
         //
         functions->dlopen = &::dlopen;
         functions->dlsym = &::dlsym;
@@ -220,9 +220,7 @@ int main(int argc, char** argv) {
     std::printf("Mapped boot_code at 0x%llx\n", boot_code);
     std::printf("Mapped boot_data at 0x%llx\n", boot_data);
 
-    //
-    // Do not sign function pointers for non arm64e
-    //
+    // Select pointer-authentication handling based on the target architecture.
     bool arm64e = is_arm64e(pid);
 
     //
@@ -255,8 +253,7 @@ int main(int argc, char** argv) {
     arm_thread_state64_set_sp(state, reinterpret_cast<void*>(boot_data + (reinterpret_cast<uintptr_t>(&context.stack_storage) + 0x3f80) - boot_data_local));
 
     //
-    // Use thread_convert_thread_state to convert the thread state from the current process to the target process.
-    // Note - we do not support arm64e.
+    // Convert the current process's thread state for use in the target process.
     //
     thread_act_array_t act_list = nullptr;
     mach_msg_type_number_t act_listCnt = 0;
